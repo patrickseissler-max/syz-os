@@ -1,0 +1,68 @@
+name: SyZ OS bauen
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [build.sh, syz-system.sh, logo.svg, syz-transfer.py, syz-willkommen.py, syz-geraete.py, syz-bootmenu.py, syz-entfernen.py, .github/workflows/build.yml]
+permissions:
+  contents: write
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Windows-Programm bauen
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          python syz-transfer.py --selftest
+          pyinstaller --onefile --windowed --name Windows-SyZOS-Transfer syz-transfer.py
+          python syz-entfernen.py --selftest
+          pyinstaller --onefile --windowed --uac-admin --name SyZOS-entfernen syz-entfernen.py
+          if (-not (Test-Path dist/SyZOS-entfernen.exe)) { throw "entfernen-exe fehlt" }
+          if (-not (Test-Path dist/Windows-SyZOS-Transfer.exe)) { throw "exe fehlt" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transfer-exe
+          path: dist/*.exe
+  iso:
+    needs: exe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: transfer-exe
+          path: transfer
+      - name: Versionsnummer
+        run: echo "EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Platz schaffen
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL && df -h .
+      - name: ISO bauen
+        run: docker run --rm --privileged -e BUILD_NUMBER=$EPOCH -v "$PWD:/work" debian:trixie bash /work/build.sh
+      - name: In Teile aufteilen
+        run: |
+          sudo chown -R "$USER" out
+          cd out
+          sha256sum syz-os.iso > pruefsumme.txt
+          ls -l syz-os.iso
+          split -b 1900M -d syz-os.iso syz-os.iso.teil
+          rm syz-os.iso
+          LISTE=$(ls syz-os.iso.teil* | paste -sd+)
+          printf '@echo off\r\ncd /d "%%~dp0"\r\ncopy /b %s syz-os.iso\r\necho Fertig: syz-os.iso\r\npause\r\n' "$LISTE" > zusammenfuegen.bat
+      - name: Update-Paket fuer SyZ Update
+        run: |
+          mkdir upd
+          cp syz-store.py syz-pdf.py syz-flatpak.py syz-windows.py syz-deinstall.py syz-update.py upd/
+          cp syz-epic.py syz-claude.py syz-chatgpt.py syz-geraete.py syz-willkommen.py syz-bootmenu.py upd/
+          printf '%s\n' "$EPOCH" > upd/build.txt
+          printf '%s\n' "syz-store.py /usr/local/bin/syz-store" "syz-pdf.py /usr/local/bin/syz-pdf" "syz-flatpak.py /usr/local/bin/syz-flatpak" "syz-windows.py /usr/local/bin/syz-windows" "syz-deinstall.py /usr/local/bin/syz-deinstall" "syz-update.py /usr/local/bin/syz-update" "syz-epic.py /usr/local/sbin/syz-epic" "syz-claude.py /usr/local/sbin/syz-claude" "syz-chatgpt.py /usr/local/sbin/syz-chatgpt" "syz-geraete.py /usr/local/bin/syz-geraete" "syz-willkommen.py /usr/local/bin/syz-willkommen" "syz-bootmenu.py /usr/local/sbin/syz-bootmenu" > upd/manifest.txt
+          tar -C upd -czf out/syz-update.tar.gz $(ls upd)
+          sha256sum out/syz-update.tar.gz | cut -d' ' -f1 > out/syz-update.sha256
+      - name: Download bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "Alle Dateien in einen Ordner laden, zusammenfuegen.bat starten, die entstandene syz-os.iso mit Rufus auf den USB-Stick schreiben." "" "- Windows-Spiele: Mono (.NET) und Grafik (DXVK) werden mitgeliefert" "- SyZ Update eingebaut" "- Leerer Desktop nach jedem Neustart, X11-Sitzung waehlbar" "" "Version: $EPOCH" > notes.txt
+          gh release create "build-${{ github.run_number }}" out/* --title "SyZ OS 0.4 (Build ${{ github.run_number }})" --notes-file notes.txt
