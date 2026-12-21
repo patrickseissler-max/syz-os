@@ -19,6 +19,8 @@ GEFRAGT = os.path.expanduser("~/.local/share/syz/nvidia-gefragt")
 NVIDIA_ID = "10de"
 # Das Paket, das nvidia-detect empfiehlt, muss so aussehen (nichts anderes wird installiert)
 PAKET_MUSTER = re.compile(r"^nvidia(-[a-z0-9]+)*-driver$")
+MODESET = "/etc/modprobe.d/zz-syz-nvidia.conf"
+MODESET_TEXT = "options nvidia-drm modeset=1\n"
 NONFREE = """Types: deb
 URIs: http://deb.debian.org/debian
 Suites: trixie trixie-updates
@@ -130,6 +132,21 @@ def quellen_texte():
     return texte
 
 
+def wayland_einschalten(pfad=MODESET, initramfs=True):
+    """Ohne modeset=1 startet der Schreibtisch (Wayland) mit dem Nvidia-Treiber nicht, man landet
+    immer wieder im Anmeldefenster. True, wenn etwas geaendert wurde."""
+    try:
+        if open(pfad).read() == MODESET_TEXT:
+            return False
+    except OSError:
+        pass
+    with open(pfad, "w") as f:
+        f.write(MODESET_TEXT)
+    if initramfs:
+        lauf(["update-initramfs", "-u", "-k", "all"])
+    return True
+
+
 def auto():
     if os.geteuid() != 0:
         return 2
@@ -139,7 +156,9 @@ def auto():
         melden("Nvidia-Karte erkannt. Im Live-System vom Stick wird kein Treiber installiert (das geht erst nach der Installation).")
         return 0
     if os.path.exists("/proc/driver/nvidia/version") or any(installiert(p) for p in ("nvidia-driver", "nvidia-tesla-470-driver", "nvidia-legacy-390xx-driver")):
-        return 0  # Treiber ist schon da
+        if wayland_einschalten():  # Treiber ist schon da, nur die Einstellung fehlte
+            melden("Die Einstellung für den Nvidia-Treiber wurde ergänzt. Bitte den Computer neu starten.")
+        return 0
     log("=== SyZ Nvidia ===")
     if not sources_haben_nonfree(quellen_texte()):
         with open("/etc/apt/sources.list.d/syz-nonfree.sources", "w") as f:
@@ -161,6 +180,7 @@ def auto():
     if lauf(["apt-get", "install", "-y"] + liste).returncode != 0:
         melden("Der Nvidia-Treiber (%s) ließ sich nicht installieren. Der Computer läuft unverändert weiter. Protokoll: %s" % (paket, LOG))
         return 1
+    wayland_einschalten()
     text = "Nvidia-Treiber (%s) installiert. Bitte den Computer neu starten." % paket
     if secure_boot_an():
         pw = "".join(secrets.choice("23456789") for _ in range(8))
@@ -212,6 +232,11 @@ def selftest():
     assert not sources_haben_nonfree(["Components: main"]) and not sources_haben_nonfree(["Components: main non-free-firmware"])
     assert sources_haben_nonfree(["Components: main contrib non-free non-free-firmware"]) and sources_haben_nonfree(["deb http://x trixie main non-free"])
     assert not sources_haben_nonfree(["# deb http://x trixie main non-free"])
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        ziel = os.path.join(d, "x.conf")
+        assert wayland_einschalten(ziel, False) and not wayland_einschalten(ziel, False)
+        assert open(ziel).read() == MODESET_TEXT
     print("NVIDIA-OK")
     return 0
 
