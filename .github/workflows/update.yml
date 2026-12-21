@@ -1,0 +1,34 @@
+name: SyZ Update bauen
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [syz-store.py, syz-pdf.py, syz-flatpak.py, syz-windows.py, syz-deinstall.py, syz-update.py, syz-epic.py, syz-claude.py, syz-chatgpt.py, syz-geraete.py, syz-willkommen.py, syz-bootmenu.py, syz-nvidia.py, .github/workflows/update.yml]
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Pruefen
+        run: |
+          for f in syz-*.py; do python3 -m py_compile "$f"; done
+      - name: Paket bauen
+        run: |
+          EPOCH=$(date +%s)
+          echo "EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          mkdir upd out
+          cp syz-store.py syz-pdf.py syz-flatpak.py syz-windows.py syz-deinstall.py syz-update.py upd/
+          cp syz-epic.py syz-claude.py syz-chatgpt.py syz-geraete.py syz-willkommen.py syz-bootmenu.py syz-nvidia.py upd/
+          printf '%s\n' "$EPOCH" > upd/build.txt
+          printf '%s\n' "syz-store.py /usr/local/bin/syz-store" "syz-pdf.py /usr/local/bin/syz-pdf" "syz-flatpak.py /usr/local/bin/syz-flatpak" "syz-windows.py /usr/local/bin/syz-windows" "syz-deinstall.py /usr/local/bin/syz-deinstall" "syz-update.py /usr/local/bin/syz-update" "syz-epic.py /usr/local/sbin/syz-epic" "syz-claude.py /usr/local/sbin/syz-claude" "syz-chatgpt.py /usr/local/sbin/syz-chatgpt" "syz-geraete.py /usr/local/bin/syz-geraete" "syz-willkommen.py /usr/local/bin/syz-willkommen" "syz-bootmenu.py /usr/local/sbin/syz-bootmenu" "syz-nvidia.py /usr/local/sbin/syz-nvidia" > upd/manifest.txt
+          tar -C upd -czf out/syz-update.tar.gz $(ls upd)
+          sha256sum out/syz-update.tar.gz | cut -d' ' -f1 > out/syz-update.sha256
+      - name: Veroeffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "SyZ Update (nur Programme, keine neue ISO)." "" "- Neue SyZ-Programme eingespielt" "- Nvidia-Grafikkarten: der passende Treiber wird eingerichtet (es wird vorher gefragt)" "" "Version: $EPOCH" > notes.txt
+          gh release create "update-$EPOCH" out/* --title "SyZ Update $EPOCH" --notes-file notes.txt
