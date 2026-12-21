@@ -66,7 +66,14 @@ def empfohlenes_paket(detect_text):
 
 
 def sources_haben_nonfree(texte):
-    return any("non-free" in t for t in texte)
+    # "non-free" als eigenes Wort; "non-free-firmware" zaehlt NICHT
+    for t in texte:
+        for zeile in t.splitlines():
+            if zeile.lstrip().startswith("#"):
+                continue
+            if re.search(r"(?<![\w-])non-free(?![\w-])", zeile):
+                return True
+    return False
 
 
 def secure_boot_an():
@@ -202,7 +209,9 @@ def selftest():
     assert empfohlenes_paket("Uh oh. Your card is only supported by the 390 legacy drivers series.\nIt is recommended to install the\n    nvidia-legacy-390xx-driver package.") == "nvidia-legacy-390xx-driver"
     assert empfohlenes_paket("Your card is not supported. Install rm-rf-driver;") is None
     assert empfohlenes_paket("") is None
-    assert not sources_haben_nonfree(["Components: main"]) and sources_haben_nonfree(["Components: main non-free-firmware"])
+    assert not sources_haben_nonfree(["Components: main"]) and not sources_haben_nonfree(["Components: main non-free-firmware"])
+    assert sources_haben_nonfree(["Components: main contrib non-free non-free-firmware"]) and sources_haben_nonfree(["deb http://x trixie main non-free"])
+    assert not sources_haben_nonfree(["# deb http://x trixie main non-free"])
     print("NVIDIA-OK")
     return 0
 
