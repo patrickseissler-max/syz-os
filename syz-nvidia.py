@@ -37,11 +37,7 @@ Suites: /
 Signed-By: %s
 """ % (NV_URL, NV_KEY)
 NV_PIN = "/etc/apt/preferences.d/syz-nvidia"
-NV_PIN_TEXT = """Package: *
-Pin: origin developer.download.nvidia.com
-Pin-Priority: 100
-
-Package: src:nvidia-graphics-drivers:any src:nvidia-kmod-open:any src:nvidia-modprobe src:nvidia-persistenced src:nvidia-settings src:nvidia-xconfig
+NV_PIN_TEXT = """Package: src:nvidia-graphics-drivers:any src:nvidia-kmod-open:any src:nvidia-modprobe src:nvidia-persistenced src:nvidia-settings src:nvidia-xconfig
 Pin: version %s.*
 Pin-Priority: 1000
 """ % NV_ZWEIG
