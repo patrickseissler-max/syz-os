@@ -20,15 +20,18 @@ jobs:
           printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main contrib non-free non-free-firmware\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' > /etc/apt/sources.list.d/debian.sources
           apt-get update -qq; apt-get install -y -qq curl ca-certificates gpg xz-utils > /dev/null 2>&1
           B=https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64
-          curl -fsSL -o /usr/share/keyrings/syz-nvidia.gpg $B/cuda-archive-keyring.gpg; sha256sum /usr/share/keyrings/syz-nvidia.gpg; gpg --show-keys /usr/share/keyrings/syz-nvidia.gpg
-          echo "== Debian"; apt-cache policy nvidia-driver nvidia-tesla-470-driver nvidia-legacy-390xx-driver nvidia-detect linux-image-amd64 xwayland libnvidia-egl-wayland1 | grep -E '^[a-z]|Candidate'
-          mkdir -p /tmp/d; cd /tmp/d; chmod 777 .; apt-get download -qq nvidia-detect; dpkg -x nvidia-detect*.deb x; find x -type f | head -30
-          for f in $(find x -name '*.ids'); do echo "$f $(wc -w < $f)"; done; grep -n -i 'ids\|470\|tesla' x/usr/bin/nvidia-detect | head -60
-          echo "deb [arch=amd64,i386 signed-by=/usr/share/keyrings/syz-nvidia.gpg] $B/ /" > /etc/apt/sources.list.d/nv.list
+          mkdir -p /tmp/d; cd /tmp/d; chmod 777 .
+          apt-get download -qq nvidia-detect; dpkg -x nvidia-detect*.deb x
+          cd x/usr/share/nvidia
+          echo "550 kleinste: $(tr ' ' '\n' < nvidia.ids | grep -i 10de | tr a-f A-F | sort | head -3 | tr '\n' ' ') "
+          tr ' ' '\n' < nvidia.ids | tr a-f A-F | sort -u > /tmp/a; for l in tesla-470 legacy-390xx legacy-340xx; do tr ' ' '\n' < nvidia-$l.ids | tr a-f A-F | sort -u > /tmp/b; echo "$l ohne 550, groesste: $(comm -13 /tmp/a /tmp/b | tail -3 | tr '\n' ' ')"; done
+          cd /tmp/d; curl -fsSL -O $B/cuda-keyring_1.1-1_all.deb; sha256sum cuda-keyring*; dpkg -c cuda-keyring*; dpkg -e cuda-keyring*.deb c; head -50 c/*inst; dpkg -x cuda-keyring*.deb k; find k -name '*.list' -exec cat {} +; find k -name '*.pin*' -exec cat {} +
+          G=$(find $PWD/k -name '*.gpg'); gpg --show-keys $G; install -m 644 $G /usr/share/keyrings/syz-nvidia.gpg; sha256sum $G
+          echo "deb [signed-by=/usr/share/keyrings/syz-nvidia.gpg] $B/ /" > /etc/apt/sources.list.d/nv.list
           apt-get update
           echo "== Nvidia"; apt-cache pkgnames | grep -E '^nvidia-(driver|open|kernel|settings)|^cuda-drivers' | grep -vE 'pinning-[0-9]+[.]' | sort | head -150 | tr '\n' ' '
-          for p in nvidia-driver nvidia-driver-libs:i386 nvidia-driver-libs nvidia-kernel-dkms nvidia-kernel-open-dkms cuda-drivers nvidia-open nvidia-settings; do echo "-- $p"; apt-cache madison $p | awk '{print $3,$6}' | head -40 | tr '\n' ';'; echo; done
-          for v in 580 595 610 620; do echo "== pin $v"; apt-cache policy nvidia-driver-pinning-$v | head -4; done
-          apt-cache show nvidia-driver | grep -E '^(Version|Depends|Recommends)' | head -6
+          for p in nvidia-driver nvidia-driver-libs:i386 nvidia-driver-libs nvidia-kernel-dkms nvidia-kernel-open-dkms cuda-drivers nvidia-open nvidia-settings libnvidia-glcore:i386 libnvidia-egl-wayland1; do echo "-- $p"; apt-cache madison $p | awk '{print $3,$6}' | head -40 | tr '\n' ';'; echo; done
+          for v in 580 595; do apt-get download -qq nvidia-driver-pinning-$v; done; for f in nvidia-driver-pinning*.deb; do dpkg -x $f p; cat p/etc/apt/preferences.d/*; done
+          apt-cache show nvidia-driver nvidia-open | grep -E '^(Package|Version|Depends|Recommends)' | head -12
       - if: always()
         run: (echo '~~~'; tail -c 60000 /tmp/log; echo '~~~') >> "$GITHUB_STEP_SUMMARY"
