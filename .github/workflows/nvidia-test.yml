@@ -4,34 +4,84 @@ on:
     branches: [nvidia-test]
   workflow_dispatch:
 jobs:
-  pakete:
+  test:
     runs-on: ubuntu-latest
     container: debian:13
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        fall: [kollege, mittel, alt, neu, offline]
     defaults:
       run:
         shell: bash
     steps:
-      - name: Paketlage
+      - uses: actions/checkout@v4
+      - name: Test
         run: |
           set +e +o pipefail
           exec > >(tee -a /tmp/log) 2>&1
-          export DEBIAN_FRONTEND=noninteractive
+          export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+          F=${{ matrix.fall }}; FEHLER=0
+          ok() { if eval "$2"; then echo "OK      $1"; else echo "FEHLER  $1"; FEHLER=1; fi; }
           dpkg --add-architecture i386
-          printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main contrib non-free non-free-firmware\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' > /etc/apt/sources.list.d/debian.sources
-          apt-get update -qq; apt-get install -y -qq curl ca-certificates gpg xz-utils > /dev/null 2>&1
-          B=https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64
-          mkdir -p /tmp/d; cd /tmp/d; chmod 777 .
-          apt-get download -qq nvidia-detect; dpkg -x nvidia-detect*.deb x
-          cd x/usr/share/nvidia
-          echo "550 kleinste: $(tr ' ' '\n' < nvidia.ids | grep -i 10de | tr a-f A-F | sort | head -3 | tr '\n' ' ') "
-          tr ' ' '\n' < nvidia.ids | tr a-f A-F | sort -u > /tmp/a; for l in tesla-470 legacy-390xx legacy-340xx; do tr ' ' '\n' < nvidia-$l.ids | tr a-f A-F | sort -u > /tmp/b; echo "$l ohne 550, groesste: $(comm -13 /tmp/a /tmp/b | tail -3 | tr '\n' ' ')"; done
-          cd /tmp/d; curl -fsSL -O $B/cuda-keyring_1.1-1_all.deb; sha256sum cuda-keyring*; dpkg -c cuda-keyring*; dpkg -e cuda-keyring*.deb c; head -50 c/*inst; dpkg -x cuda-keyring*.deb k; find k -name '*.list' -exec cat {} +; find k -name '*.pin*' -exec cat {} +
-          G=$(find $PWD/k -name '*.gpg'); gpg --show-keys $G; install -m 644 $G /usr/share/keyrings/syz-nvidia.gpg; sha256sum $G
-          echo "deb [signed-by=/usr/share/keyrings/syz-nvidia.gpg] $B/ /" > /etc/apt/sources.list.d/nv.list
-          apt-get update
-          echo "== Nvidia"; apt-cache pkgnames | grep -E '^nvidia-(driver|open|kernel|settings)|^cuda-drivers' | grep -vE 'pinning-[0-9]+[.]' | sort | head -150 | tr '\n' ' '
-          for p in nvidia-driver nvidia-driver-libs:i386 nvidia-driver-libs nvidia-kernel-dkms nvidia-kernel-open-dkms cuda-drivers nvidia-open nvidia-settings libnvidia-glcore:i386 libnvidia-egl-wayland1; do echo "-- $p"; apt-cache madison $p | awk '{print $3,$6}' | head -40 | tr '\n' ';'; echo; done
-          for v in 580 595; do apt-get download -qq nvidia-driver-pinning-$v; done; for f in nvidia-driver-pinning*.deb; do dpkg -x $f p; cat p/etc/apt/preferences.d/*; done
-          apt-cache show nvidia-driver nvidia-open | grep -E '^(Package|Version|Depends|Recommends)' | head -12
+          sed -i 's/^Components:.*/Components: main non-free-firmware/' /etc/apt/sources.list.d/debian.sources
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends python3 ca-certificates kmod initramfs-tools linux-image-amd64 xserver-xorg-core plasma-session-x11 xwayland libgl1:i386 > /tmp/apt.log 2>&1 || tail -5 /tmp/apt.log
+          case $F in kollege|neu|offline) ID=2803;; mittel) ID=1b80;; alt) ID=1180;; esac
+          cat > /usr/bin/lspci <<EOS
+          #!/bin/sh
+          case "\$*" in
+          *-nn*) echo "06:00.0 VGA compatible controller [0300]: NVIDIA Corporation Test [10de:$ID] (rev a1)";;
+          *) echo '06:00.0 "0300" "10de" "$ID" -ra1 "1043" "88d6"';;
+          esac
+          EOS
+          chmod 755 /usr/bin/lspci; dpkg-divert --local --rename --add /usr/bin/lspci.x > /dev/null
+          printf '#!/bin/sh\nexit 0\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d
+          mkdir -p /etc/sddm.conf.d; printf '[Autologin]\nUser=x\nSession=plasma\n' > /etc/sddm.conf.d/zz-syz-autologin.conf
+          NV="python3 syz-nvidia.py"; M=/var/lib/syz/nvidia-meldung.txt; X=/etc/sddm.conf.d/zzz-syz-nvidia-x11.conf
+          V() { dpkg-query -W -f '${Version}' nvidia-driver 2>/dev/null; }
+          K=$(ls /boot/vmlinuz-* | sort -V | tail -1 | sed 's/.*vmlinuz-//')
+          stand() {
+            echo "--- Treiber $(V), Kernel $K"; cat $M 2>/dev/null
+            depmod $K; modprobe -S $K --show-depends nvidia-drm 2>&1 | tail -4; modprobe -S $K -c | grep -iE '^(options|alias|install|blacklist).*(nvidia[-_]drm|nouveau|nvidia )' | head
+            ldconfig -p | grep -c libGLX_nvidia; ls /usr/share/egl/egl_external_platform.d /usr/lib/x86_64-linux-gnu/gbm 2>&1 | tr '\n' ' '; echo
+          }
+          altertreiber() {
+            sed -i 's/^Components:.*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; apt-get update -qq
+            apt-get install -y dkms linux-headers-amd64 nvidia-driver firmware-misc-nonfree mokutil nvidia-driver-libs:i386 nvidia-detect > /tmp/550.log 2>&1 || tail -20 /tmp/550.log
+            printf 'options nvidia-drm modeset=1\n' > /etc/modprobe.d/zz-syz-nvidia.conf
+          }
+          neu_ok() {
+            ok "Treiber 595" '[[ $(V) == 595.* ]]'
+            ok "Modul 595 gebaut" '[[ $(modinfo -k $K -F version nvidia) == 595.* ]]'
+            ok "modeset beim Laden" 'modprobe -S $K --show-depends nvidia-drm | grep -q "nvidia-drm.*modeset=1"'
+            ok "kein altes Modul" '! modinfo -k $K nvidia-current > /dev/null 2>&1'
+            ok "nouveau gesperrt" 'modprobe -S $K -c | grep -q "^blacklist nouveau"'
+            ok "32-Bit-Teile" 'dpkg -s nvidia-driver-libs:i386 | grep -q "^Version: 595"'
+            ok "Wayland bleibt Standard" '[ ! -e $X ]'
+          }
+          deb_ok() {
+            ok "Treiber 550" '[[ $(V) == 550.* ]]'
+            ok "Modul 550 gebaut" '[[ $(modinfo -k $K -F version nvidia-current) == 550.* ]]'
+            ok "modeset beim Laden" 'modprobe -S $K --show-depends nvidia-drm | grep -q "modeset=1"'
+            ok "X11 als Standard" 'grep -q plasmax11 $X'
+          }
+          ok Selbsttest '$NV --selftest'
+          if [ $F = kollege ]; then
+            altertreiber; stand; $NV --auto; ok "Rueckgabe" "[ $? = 0 ]"; stand; neu_ok
+            rm -f $M; S=$(date +%s); $NV --auto; ok "Zweiter Lauf tut nichts" "[ $? = 0 -a ! -e $M -a $(( $(date +%s) - S )) -lt 20 ]"
+            echo "=== Zurueck"; $NV --zurueck; ok "Rueckgabe zurueck" "[ $? = 0 ]"; stand; deb_ok
+            $NV --auto; ok "Bleibt auf 550" '[[ $(V) == 550.* ]]'
+          elif [ $F = neu ]; then $NV --auto; ok "Rueckgabe" "[ $? = 0 ]"; stand; neu_ok
+          elif [ $F = mittel ]; then $NV --auto; ok "Rueckgabe" "[ $? = 0 ]"; stand; deb_ok
+          elif [ $F = alt ]; then $NV --auto; ok "nichts installiert" '[ -z "$(V)" -a ! -e $M ]'
+          else
+            altertreiber; cp /etc/hosts /tmp/h; echo "127.0.0.1 developer.download.nvidia.com" >> /etc/hosts
+            $NV --auto; stand; ok "550 unveraendert" '[[ $(V) == 550.* ]]'; ok "keine Reste der Quelle" '[ ! -e /etc/apt/sources.list.d/syz-nvidia.sources ]'
+          fi
+          ok "Pakete vollstaendig" '[ -z "$(dpkg -C)" ] && apt-get check -qq'
+          echo "ERGEBNIS $F: $FEHLER"; [ $FEHLER = 0 ] || tail -c 9000 /var/log/syz-nvidia.log
+          sleep 1; exit $FEHLER
       - if: always()
-        run: (echo '~~~'; tail -c 60000 /tmp/log; echo '~~~') >> "$GITHUB_STEP_SUMMARY"
+        run: (echo '~~~'; tail -c 25000 /tmp/log; echo '~~~') >> "$GITHUB_STEP_SUMMARY"
