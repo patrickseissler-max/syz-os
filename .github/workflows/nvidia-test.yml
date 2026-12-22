@@ -30,15 +30,15 @@ jobs:
           apt-get install -y -qq --no-install-recommends python3 ca-certificates kmod initramfs-tools linux-image-amd64 xserver-xorg-core systemd systemd-sysv dbus adduser udev xwayland libgl1:i386 > /tmp/apt.log 2>&1 || tail -5 /tmp/apt.log
           (cd /tmp; apt-get download -qq plasma-workspace; dpkg -c plasma-workspace_*.deb | grep -E 'sessions/'); mkdir -p /usr/share/xsessions; touch /usr/share/xsessions/plasmax11.desktop
           case $F in kollege|neu|offline) ID=2803;; mittel) ID=1b80;; alt) ID=1180;; esac
-          cat > /usr/bin/lspci <<EOS
+          cat > /usr/local/bin/lspci <<EOS
           #!/bin/sh
           case "\$*" in
           *-nn*) echo "06:00.0 VGA compatible controller [0300]: NVIDIA Corporation Test [10de:$ID] (rev a1)";;
           *) echo '06:00.0 "0300" "10de" "$ID" -ra1 "1043" "88d6"';;
           esac
           EOS
-          chmod 755 /usr/bin/lspci; dpkg-divert --local --rename --add /usr/bin/lspci.x > /dev/null
-          printf '#!/bin/sh\nexit 0\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d
+          chmod 755 /usr/local/bin/lspci; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d
           mkdir -p /etc/sddm.conf.d; printf '[Autologin]\nUser=x\nSession=plasma\n' > /etc/sddm.conf.d/zz-syz-autologin.conf
           NV="python3 syz-nvidia.py"; M=/var/lib/syz/nvidia-meldung.txt; X=/etc/sddm.conf.d/zzz-syz-nvidia-x11.conf
           V() { dpkg-query -W -f '${Version}' nvidia-driver 2>/dev/null; }
@@ -81,8 +81,8 @@ jobs:
             altertreiber; cp /etc/hosts /tmp/h; echo "127.0.0.1 developer.download.nvidia.com" >> /etc/hosts
             $NV --auto; stand; ok "550 unveraendert" '[[ $(V) == 550.* ]]'; ok "keine Reste der Quelle" '[ ! -e /etc/apt/sources.list.d/syz-nvidia.sources ]'
           fi
-          ok "Pakete vollstaendig" '[ -z "$(dpkg -C)" ] && apt-get check -qq'
-          echo "ERGEBNIS $F: $FEHLER"; [ $FEHLER = 0 ] || tail -c 9000 /var/log/syz-nvidia.log
+          ok "Pakete vollstaendig" '[ -z "$(dpkg -C)" ] && apt-get check -qq 2>/dev/null'
+          echo "ERGEBNIS $F: $FEHLER"; [ $FEHLER = 0 ] || grep -vE '^W: Target|^iple times' /var/log/syz-nvidia.log | tail -c 6000
           sleep 1; exit $FEHLER
       - if: always()
         run: (echo '~~~'; tail -c 25000 /tmp/log; echo '~~~') >> "$GITHUB_STEP_SUMMARY"
