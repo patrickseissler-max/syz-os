@@ -1,0 +1,34 @@
+name: Nvidia Test
+on:
+  push:
+    branches: [nvidia-test]
+  workflow_dispatch:
+jobs:
+  pakete:
+    runs-on: ubuntu-latest
+    container: debian:13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Paketlage
+        run: |
+          set +e +o pipefail
+          exec > >(tee -a /tmp/log) 2>&1
+          export DEBIAN_FRONTEND=noninteractive
+          dpkg --add-architecture i386
+          printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main contrib non-free non-free-firmware\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' > /etc/apt/sources.list.d/debian.sources
+          apt-get update -qq; apt-get install -y -qq curl ca-certificates gpg xz-utils > /dev/null 2>&1
+          B=https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64
+          curl -fsSL -o /usr/share/keyrings/syz-nvidia.gpg $B/cuda-archive-keyring.gpg; sha256sum /usr/share/keyrings/syz-nvidia.gpg; gpg --show-keys /usr/share/keyrings/syz-nvidia.gpg
+          echo "== Debian"; apt-cache policy nvidia-driver nvidia-tesla-470-driver nvidia-legacy-390xx-driver nvidia-detect linux-image-amd64 xwayland libnvidia-egl-wayland1 | grep -E '^[a-z]|Candidate'
+          mkdir -p /tmp/d; cd /tmp/d; chmod 777 .; apt-get download -qq nvidia-detect; dpkg -x nvidia-detect*.deb x; find x -type f | head -30
+          for f in $(find x -name '*.ids'); do echo "$f $(wc -w < $f)"; done; grep -n -i 'ids\|470\|tesla' x/usr/bin/nvidia-detect | head -60
+          echo "deb [arch=amd64,i386 signed-by=/usr/share/keyrings/syz-nvidia.gpg] $B/ /" > /etc/apt/sources.list.d/nv.list
+          apt-get update
+          echo "== Nvidia"; apt-cache pkgnames | grep -E '^nvidia-(driver|open|kernel|settings)|^cuda-drivers' | grep -vE 'pinning-[0-9]+[.]' | sort | head -150 | tr '\n' ' '
+          for p in nvidia-driver nvidia-driver-libs:i386 nvidia-driver-libs nvidia-kernel-dkms nvidia-kernel-open-dkms cuda-drivers nvidia-open nvidia-settings; do echo "-- $p"; apt-cache madison $p | awk '{print $3,$6}' | head -40 | tr '\n' ';'; echo; done
+          for v in 580 595 610 620; do echo "== pin $v"; apt-cache policy nvidia-driver-pinning-$v | head -4; done
+          apt-cache show nvidia-driver | grep -E '^(Version|Depends|Recommends)' | head -6
+      - if: always()
+        run: (echo '~~~'; tail -c 60000 /tmp/log; echo '~~~') >> "$GITHUB_STEP_SUMMARY"
