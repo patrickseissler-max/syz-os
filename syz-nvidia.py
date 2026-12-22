@@ -22,6 +22,12 @@ NVIDIA_ID = "10de"
 PAKET_MUSTER = re.compile(r"^nvidia(-[a-z0-9]+)*-driver$")
 MODESET = "/etc/modprobe.d/zz-syz-nvidia.conf"
 MODESET_TEXT = "options nvidia-drm modeset=1\n"
+# Beim Wechsel auf den Treiber von Nvidia gehen dessen eigene Einstellungen verloren, darum hier vollstaendig
+MODESET_TEXT_NEU = MODESET_TEXT + """blacklist nouveau
+options nvidia NVreg_TemporaryFilePath=/var/tmp
+options nvidia NVreg_EnableS0ixPowerManagement=1
+options nvidia NVreg_PreserveVideoMemoryAllocations=1
+"""
 X11_CONF = "/etc/sddm.conf.d/zzz-syz-nvidia-x11.conf"
 SPERRE = "/var/lib/syz/nvidia-debian-treiber"
 # Paketquelle von Nvidia: nur fuer Karten ab GTX 16/RTX 20, fester Zweig
@@ -152,16 +158,16 @@ def quellen_texte():
     return texte
 
 
-def wayland_einschalten(pfad=MODESET, initramfs=True):
+def wayland_einschalten(pfad=MODESET, initramfs=True, text=MODESET_TEXT):
     """Ohne modeset=1 startet der Schreibtisch (Wayland) mit dem Nvidia-Treiber nicht, man landet
     immer wieder im Anmeldefenster. True, wenn etwas geaendert wurde."""
     try:
-        if open(pfad).read() == MODESET_TEXT:
+        if open(pfad).read() == text:
             return False
     except OSError:
         pass
     with open(pfad, "w") as f:
-        f.write(MODESET_TEXT)
+        f.write(text)
     if initramfs:
         lauf(["update-initramfs", "-u", "-k", "all"])
     return True
@@ -316,6 +322,10 @@ def zweig_pakete():
     return [z.split("|")[1] for z in r.stdout.splitlines() if re.match(r"^i.*\|%s\.[^|]*$" % NV_ZWEIG, z)]
 
 
+def modul_einstellungen():
+    return MODESET_TEXT_NEU if version("nvidia-driver").startswith(NV_ZWEIG + ".") else MODESET_TEXT
+
+
 def zurueck():
     """Den Treiber von Nvidia entfernen und den bewaehrten von Debian einrichten."""
     if os.geteuid() != 0:
@@ -374,7 +384,7 @@ def auto():
     if da and (art == "mittel" or da.startswith(NV_ZWEIG + ".")) and modul_version():
         if art == "mittel":
             x11_als_standard(True)
-        if wayland_einschalten():  # Treiber ist schon da, nur die Einstellung fehlte
+        if wayland_einschalten(text=modul_einstellungen()):  # Treiber ist schon da, nur die Einstellung fehlte
             melden("Die Einstellung für den Nvidia-Treiber wurde ergänzt. Bitte den Computer neu starten.")
         return 0
     log("=== SyZ Nvidia: %s, Klasse %s ===" % (", ".join("%04x" % i for i in ids), art))
@@ -393,7 +403,7 @@ def auto():
             melden("Nvidia-Karte erkannt. %s Protokoll: %s" % (fehler, LOG))
             return 1
         fertig = "Der Nvidia-Treiber (%s) ist eingerichtet. Bitte den Computer jetzt neu starten." % version("nvidia-driver")
-    if not wayland_einschalten():
+    if not wayland_einschalten(text=modul_einstellungen()):
         lauf(["update-initramfs", "-u", "-k", "all"])
     melden(fertig + secure_boot_text())
     return 0
