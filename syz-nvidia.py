@@ -5,6 +5,7 @@ Aufrufe:
   syz-nvidia --auto        (als Administrator) installiert den Treiber, wenn eine Nvidia-Karte da ist und er fehlt;
                            schreibt das Ergebnis nach /var/lib/syz/nvidia-meldung.txt
   syz-nvidia --login       beim Anmelden: fragt einmal, ob der Treiber installiert werden soll
+  syz-nvidia --zurueck     (als Administrator) entfernt den Treiber von Nvidia, richtet den von Debian ein
   syz-nvidia --selftest    Pruefung ohne Hardware
 """
 import os
@@ -21,6 +22,29 @@ NVIDIA_ID = "10de"
 PAKET_MUSTER = re.compile(r"^nvidia(-[a-z0-9]+)*-driver$")
 MODESET = "/etc/modprobe.d/zz-syz-nvidia.conf"
 MODESET_TEXT = "options nvidia-drm modeset=1\n"
+X11_CONF = "/etc/sddm.conf.d/zzz-syz-nvidia-x11.conf"
+SPERRE = "/var/lib/syz/nvidia-debian-treiber"
+# Paketquelle von Nvidia: nur fuer Karten ab GTX 16/RTX 20, fester Zweig
+NV_ZWEIG = "595"
+NV_URL = "https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64"
+NV_KEYDEB = "cuda-keyring_1.1-1_all.deb"
+NV_KEYDEB_SHA256 = "d0d4ef986a44400f9db33c600ef33a985175e7cc63d805a10e1839c7a1e78f5f"
+NV_KEY = "/usr/share/keyrings/syz-nvidia.gpg"
+NV_QUELLE = "/etc/apt/sources.list.d/syz-nvidia.sources"
+NV_QUELLE_TEXT = """Types: deb
+URIs: %s/
+Suites: /
+Signed-By: %s
+""" % (NV_URL, NV_KEY)
+NV_PIN = "/etc/apt/preferences.d/syz-nvidia"
+NV_PIN_TEXT = """Package: *
+Pin: origin developer.download.nvidia.com
+Pin-Priority: 100
+
+Package: src:nvidia-graphics-drivers:any src:nvidia-kmod-open:any src:nvidia-modprobe src:nvidia-persistenced src:nvidia-settings src:nvidia-xconfig
+Pin: version %s.*
+Pin-Priority: 1000
+""" % NV_ZWEIG
 NONFREE = """Types: deb
 URIs: http://deb.debian.org/debian
 Suites: trixie trixie-updates
@@ -147,64 +171,246 @@ def wayland_einschalten(pfad=MODESET, initramfs=True):
     return True
 
 
+def karten_ids(lspci_text):
+    """Geraetenummern aller Nvidia-Bildschirmkarten, z. B. [0x2803]."""
+    ids = []
+    for zeile in lspci_text.splitlines():
+        if hat_nvidia(zeile):
+            ids += [int(x, 16) for x in re.findall(r"\[10de:([0-9a-f]{4})\]", zeile.lower())]
+    return ids
+
+
+def klasse(ids):
+    """neu = GTX 16/RTX 20 und neuer, mittel = GTX 750 bis GTX 10/Titan V, alt = davor.
+    Bei mehreren Karten zaehlt die aelteste, die noch einen Nvidia-Treiber hat."""
+    brauchbar = [i for i in ids if i >= 0x1340]
+    if not brauchbar:
+        return "alt"
+    return "mittel" if min(brauchbar) < 0x1E00 else "neu"
+
+
+def version(paket):
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Abbrev}|${Version}", paket], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    status, _, v = r.stdout.partition("|")
+    return v if r.returncode == 0 and status.startswith("ii") else ""
+
+
+def apt(*args):
+    return lauf(["apt-get", "-y", "-o", "DPkg::Lock::Timeout=300", "-o", "Dpkg::Options::=--force-confdef",
+                 "-o", "Dpkg::Options::=--force-confold"] + list(args), stdin=subprocess.DEVNULL).returncode == 0
+
+
+def neuester_kernel():
+    """Der Kernel, der beim naechsten Start geladen wird."""
+    ks = [n[len("vmlinuz-"):] for n in os.listdir("/boot") if n.startswith("vmlinuz-")]
+    return max(ks, key=lambda k: [int(x) for x in re.findall(r"\d+", k)]) if ks else os.uname().release
+
+
+def modul_version():
+    """Version des Nvidia-Moduls fuer den naechsten Start, leer wenn es nicht gebaut wurde."""
+    for name in ("nvidia", "nvidia-current"):
+        r = subprocess.run(["modinfo", "-k", neuester_kernel(), "-F", "version", name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.split()[0]
+    return ""
+
+
+def grundpakete():
+    pakete = ["dkms", "linux-image-amd64", "linux-headers-amd64", "firmware-misc-nonfree", "mokutil"]
+    kopf = "linux-headers-" + os.uname().release
+    if subprocess.run(["apt-cache", "show", kopf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        pakete.append(kopf)
+    return pakete
+
+
+def treiberpakete():
+    fremd = subprocess.run(["dpkg", "--print-foreign-architectures"], stdout=subprocess.PIPE, text=True).stdout.split()
+    return ["nvidia-driver"] + (["nvidia-driver-libs:i386"] if "i386" in fremd else [])
+
+
+def nvidia_quelle_an():
+    """Nvidias eigene Paketquelle eintragen, nur fuer den Treiber und nur fuer einen festen Zweig."""
+    import hashlib
+    import tempfile
+    import urllib.request
+    try:
+        daten = urllib.request.urlopen(NV_URL + "/" + NV_KEYDEB, timeout=60).read()
+        if hashlib.sha256(daten).hexdigest() != NV_KEYDEB_SHA256:
+            log("Schluesselpaket von Nvidia hat eine andere Pruefsumme")
+            return False
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/k.deb", "wb") as f:
+                f.write(daten)
+            if lauf(["dpkg-deb", "-x", d + "/k.deb", d + "/k"]).returncode != 0:
+                return False
+            with open(d + "/k/usr/share/keyrings/cuda-archive-keyring.gpg", "rb") as f:
+                schluessel = f.read()
+        for pfad, inhalt in ((NV_KEY, schluessel), (NV_PIN, NV_PIN_TEXT.encode()), (NV_QUELLE, NV_QUELLE_TEXT.encode())):
+            with open(pfad, "wb") as f:
+                f.write(inhalt)
+            os.chmod(pfad, 0o644)
+    except OSError as e:
+        log("Nvidia-Paketquelle: %s" % e)
+        return False
+    return True
+
+
+def nvidia_quelle_aus():
+    for pfad in (NV_QUELLE, NV_PIN):
+        if os.path.exists(pfad):
+            os.remove(pfad)
+
+
+def x11_als_standard(an):
+    """Treiber 550 flackert unter Wayland (Steam). Mit ihm wird automatisch die X11-Sitzung gestartet."""
+    if an and os.path.exists("/usr/share/xsessions/plasmax11.desktop"):
+        os.makedirs(os.path.dirname(X11_CONF), exist_ok=True)
+        with open(X11_CONF, "w") as f:
+            f.write("[Autologin]\nSession=plasmax11\n")
+    elif os.path.exists(X11_CONF):
+        os.remove(X11_CONF)
+
+
+def debian_treiber():
+    """Treiber 550 von Debian einrichten. Gibt den Fehlertext zurueck, leer wenn alles geklappt hat."""
+    if not sources_haben_nonfree(quellen_texte()):
+        with open("/etc/apt/sources.list.d/syz-nonfree.sources", "w") as f:
+            f.write(NONFREE)
+    if not apt("update"):
+        return "Die Paketlisten konnten nicht geladen werden. Bitte die Internetverbindung prüfen und das Update noch einmal starten."
+    if not apt("install", "nvidia-detect"):
+        return "Das Erkennungsprogramm ließ sich nicht installieren."
+    if empfohlenes_paket(lauf(["nvidia-detect"]).stdout) != "nvidia-driver":
+        return "Für diese Karte gibt es keinen passenden Nvidia-Treiber. Sie läuft weiter mit dem freien Treiber."
+    if not apt("install", *(grundpakete() + treiberpakete())) or not modul_version():
+        return "Der Treiber ließ sich nicht einrichten."
+    x11_als_standard(True)
+    return ""
+
+
+def neuer_treiber():
+    """Treiber direkt von Nvidia einrichten. True, wenn er fuer den naechsten Start bereit ist."""
+    if not sources_haben_nonfree(quellen_texte()):
+        with open("/etc/apt/sources.list.d/syz-nonfree.sources", "w") as f:
+            f.write(NONFREE)
+    # Erst alles herunterladen: bricht das Internet ab, bleibt der Computer unveraendert
+    alle = None
+    if nvidia_quelle_an() and apt("update"):
+        alle = grundpakete() + treiberpakete() + ["nvidia-kernel-open-dkms"]
+        if not apt("install", "--download-only", *alle):
+            alle = None
+    if alle is None:
+        nvidia_quelle_aus()
+        apt("update")
+        return False
+    if apt("install", *alle) and version("nvidia-driver").startswith(NV_ZWEIG + ".") and modul_version().startswith(NV_ZWEIG + "."):
+        # Reste vom alten Treiber (nur Einstellungen) koennten das Laden stoeren
+        r = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Abbrev}|${binary:Package}\n"], stdout=subprocess.PIPE, text=True)
+        reste = [z.split("|")[1] for z in r.stdout.splitlines() if z.startswith("rc") and "nvidia" in z]
+        if reste:
+            lauf(["dpkg", "--purge"] + reste)
+        x11_als_standard(False)
+        return True
+    return False
+
+
+def zweig_pakete():
+    """Alle Pakete, die aus dem Treiberzweig von Nvidia stammen."""
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Abbrev}|${binary:Package}|${Version}\n"], stdout=subprocess.PIPE, text=True)
+    return [z.split("|")[1] for z in r.stdout.splitlines() if re.match(r"^i.*\|%s\.[^|]*$" % NV_ZWEIG, z)]
+
+
+def zurueck():
+    """Den Treiber von Nvidia entfernen und den bewaehrten von Debian einrichten."""
+    if os.geteuid() != 0:
+        print("Bitte so aufrufen: sudo syz-nvidia --zurueck")
+        return 2
+    log("=== Zurueck zum Debian-Treiber ===")
+    lauf(["dpkg", "--configure", "-a"], stdin=subprocess.DEVNULL)
+    nvidia_quelle_aus()
+    weg = zweig_pakete()
+    if weg:
+        apt("purge", *weg)
+    # Merken, damit das naechste Update den neuen Treiber nicht wieder einspielt
+    os.makedirs(os.path.dirname(SPERRE), exist_ok=True)
+    open(SPERRE, "w").close()
+    fehler = debian_treiber()
+    wayland_einschalten()
+    lauf(["update-initramfs", "-u", "-k", "all"])
+    text = fehler or "Der bewährte Nvidia-Treiber ist wieder eingerichtet. Bitte den Computer neu starten."
+    melden(text)
+    print(text)
+    return 1 if fehler else 0
+
+
+def secure_boot_text():
+    if not secure_boot_an():
+        return ""
+    schluessel = "/var/lib/dkms/mok.pub"
+    if os.path.exists(schluessel):
+        t = subprocess.run(["mokutil", "--test-key", schluessel], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if "already enrolled" in t.stdout:
+            return ""
+        pw = "".join(secrets.choice("23456789") for _ in range(8))
+        if subprocess.run(["mokutil", "--import", schluessel], input="%s\n%s\n" % (pw, pw), text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT).returncode == 0:
+            return ("\n\nSecure Boot ist an. Beim Neustart erscheint ein blauer Bildschirm (MOK-Verwaltung):\n"
+                    "1. Taste drücken, dann „Enroll MOK“ wählen\n2. „Continue“ und „Yes“\n3. Passwort eingeben: %s\n4. „Reboot“\n"
+                    "Ohne diesen Schritt lädt der Treiber nicht." % pw)
+    return "\n\nSecure Boot ist an, der Schlüssel konnte nicht vorbereitet werden. Am einfachsten Secure Boot im BIOS ausschalten, dann lädt der Treiber."
+
+
 def auto():
     if os.geteuid() != 0:
         return 2
-    if not hat_nvidia(aktuelle_lspci()):
+    ids = karten_ids(aktuelle_lspci())
+    if not ids:
         return 0  # keine Nvidia-Karte: nichts zu tun, keine Meldung
     if im_live_system():
         melden("Nvidia-Karte erkannt. Im Live-System vom Stick wird kein Treiber installiert (das geht erst nach der Installation).")
         return 0
-    if os.path.exists("/proc/driver/nvidia/version") or any(installiert(p) for p in ("nvidia-driver", "nvidia-tesla-470-driver", "nvidia-legacy-390xx-driver")):
+    art = klasse(ids)
+    if art == "alt":
+        return 0  # dafuer gibt es keinen Nvidia-Treiber mehr, der freie Treiber laeuft schon
+    if art == "neu" and os.path.exists(SPERRE):
+        art = "mittel"
+    da = version("nvidia-driver")
+    if da and (art == "mittel" or da.startswith(NV_ZWEIG + ".")) and modul_version():
+        if art == "mittel":
+            x11_als_standard(True)
         if wayland_einschalten():  # Treiber ist schon da, nur die Einstellung fehlte
             melden("Die Einstellung für den Nvidia-Treiber wurde ergänzt. Bitte den Computer neu starten.")
         return 0
-    log("=== SyZ Nvidia ===")
-    if not sources_haben_nonfree(quellen_texte()):
-        with open("/etc/apt/sources.list.d/syz-nonfree.sources", "w") as f:
-            f.write(NONFREE)
-    if lauf(["apt-get", "update"]).returncode != 0:
-        melden("Nvidia-Karte erkannt, aber die Paketlisten konnten nicht geladen werden. Bitte die Internetverbindung prüfen und das Update noch einmal starten. (Protokoll: %s)" % LOG)
+    log("=== SyZ Nvidia: %s, Klasse %s ===" % (", ".join("%04x" % i for i in ids), art))
+    lauf(["dpkg", "--configure", "-a"], stdin=subprocess.DEVNULL)
+    if art == "neu" and neuer_treiber():
+        fertig = "Der neue Nvidia-Treiber (%s) ist eingerichtet. Bitte den Computer jetzt neu starten." % version("nvidia-driver")
+    elif art == "neu" and da and version("nvidia-driver") == da and not zweig_pakete():
+        melden("Der neue Nvidia-Treiber konnte nicht geladen werden. Es wurde nichts verändert, der bisherige Treiber läuft weiter. Protokoll: %s" % LOG)
         return 1
-    if lauf(["apt-get", "install", "-y", "nvidia-detect"]).returncode != 0:
-        melden("Nvidia-Karte erkannt, aber das Erkennungsprogramm ließ sich nicht installieren. Protokoll: %s" % LOG)
-        return 1
-    paket = empfohlenes_paket(lauf(["nvidia-detect"]).stdout)
-    if not paket:
-        melden("Nvidia-Karte erkannt, aber es gibt dafür keinen passenden Treiber in SyZ OS. Die Karte läuft weiter mit dem freien Treiber (nouveau).")
-        return 0
-    liste = ["dkms", "linux-headers-amd64", paket, "firmware-misc-nonfree", "mokutil"]
-    if subprocess.run(["dpkg", "--print-foreign-architectures"], stdout=subprocess.PIPE, text=True).stdout.split().count("i386"):
-        liste.append("nvidia-driver-libs:i386" if paket == "nvidia-driver" else "")
-    liste = [p for p in liste if p]
-    if lauf(["apt-get", "install", "-y"] + liste).returncode != 0:
-        melden("Der Nvidia-Treiber (%s) ließ sich nicht installieren. Der Computer läuft unverändert weiter. Protokoll: %s" % (paket, LOG))
-        return 1
-    wayland_einschalten()
-    text = "Nvidia-Treiber (%s) installiert. Bitte den Computer neu starten." % paket
-    if secure_boot_an():
-        pw = "".join(secrets.choice("23456789") for _ in range(8))
-        schluessel = "/var/lib/dkms/mok.pub"
-        ok = os.path.exists(schluessel) and subprocess.run(
-            ["mokutil", "--import", schluessel], input="%s\n%s\n" % (pw, pw), text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT).returncode == 0
-        if ok:
-            text += ("\n\nSecure Boot ist an. Beim Neustart erscheint ein blauer Bildschirm (MOK-Verwaltung):\n"
-                     "1. Taste drücken, dann „Enroll MOK“ wählen\n2. „Continue“ und „Yes“\n3. Passwort eingeben: %s\n4. „Reboot“\n"
-                     "Ohne diesen Schritt lädt der Treiber nicht." % pw)
-        else:
-            text += "\n\nSecure Boot ist an, der Schlüssel konnte nicht vorbereitet werden. Am einfachsten Secure Boot im BIOS ausschalten, dann lädt der Treiber."
-    melden(text)
+    else:
+        if zweig_pakete():
+            return zurueck()
+        nvidia_quelle_aus()
+        fehler = debian_treiber()
+        if fehler:
+            melden("Nvidia-Karte erkannt. %s Protokoll: %s" % (fehler, LOG))
+            return 1
+        fertig = "Der Nvidia-Treiber (%s) ist eingerichtet. Bitte den Computer jetzt neu starten." % version("nvidia-driver")
+    if not wayland_einschalten():
+        lauf(["update-initramfs", "-u", "-k", "all"])
+    melden(fertig + secure_boot_text())
     return 0
 
 
 def login():
     """Beim Anmelden einmal fragen (nur Installation, nur Nvidia, nur wenn der Treiber fehlt)."""
-    if im_live_system() or not hat_nvidia(aktuelle_lspci()):
+    ids = karten_ids(aktuelle_lspci())
+    if im_live_system() or not ids or klasse(ids) == "alt":
         return 0
     if os.path.exists("/proc/driver/nvidia/version") or os.path.exists(GEFRAGT):
         return 0
-    if any(installiert(p) for p in ("nvidia-driver", "nvidia-tesla-470-driver", "nvidia-legacy-390xx-driver")):
+    if installiert("nvidia-driver"):
         return 0
     os.makedirs(os.path.dirname(GEFRAGT), exist_ok=True)
     open(GEFRAGT, "w").close()
@@ -232,6 +438,12 @@ def selftest():
     assert not sources_haben_nonfree(["Components: main"]) and not sources_haben_nonfree(["Components: main non-free-firmware"])
     assert sources_haben_nonfree(["Components: main contrib non-free non-free-firmware"]) and sources_haben_nonfree(["deb http://x trixie main non-free"])
     assert not sources_haben_nonfree(["# deb http://x trixie main non-free"])
+    assert karten_ids(lspci_nv) == [0x2803] and karten_ids(lspci_amd) == []
+    for nummer, art in ((0x2803, "neu"), (0x1E04, "neu"), (0x2182, "neu"), (0x1F82, "neu"), (0x2C02, "neu"),
+                        (0x1B80, "mittel"), (0x1C03, "mittel"), (0x13C2, "mittel"), (0x1380, "mittel"), (0x1D81, "mittel"),
+                        (0x1180, "alt"), (0x1287, "alt"), (0x0DC4, "alt")):
+        assert klasse([nummer]) == art, hex(nummer)
+    assert klasse([0x2803, 0x1B80]) == "mittel" and klasse([0x2803, 0x1180]) == "neu"
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         ziel = os.path.join(d, "x.conf")
@@ -243,4 +455,4 @@ def selftest():
 
 if __name__ == "__main__":
     a = sys.argv[1] if len(sys.argv) > 1 else ""
-    sys.exit({"--auto": auto, "--login": login, "--selftest": selftest}.get(a, lambda: 2)())
+    sys.exit({"--auto": auto, "--login": login, "--zurueck": zurueck, "--selftest": selftest}.get(a, lambda: 2)())
