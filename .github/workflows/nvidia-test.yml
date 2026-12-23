@@ -6,12 +6,14 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    container: debian:13
+    container:
+      image: debian:13
+      options: --privileged
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        fall: [kollege, mittel, alt, neu, offline]
+        fall: [kollege, jetzt, mittel, alt, neu, offline]
     defaults:
       run:
         shell: bash
@@ -29,7 +31,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3 ca-certificates kmod initramfs-tools linux-image-amd64 xserver-xorg-core systemd systemd-sysv dbus adduser udev xwayland libgl1:i386 > /tmp/apt.log 2>&1 || tail -5 /tmp/apt.log
           (cd /tmp; apt-get download -qq plasma-workspace; dpkg -c plasma-workspace_*.deb | grep -E 'sessions/'); mkdir -p /usr/share/xsessions; touch /usr/share/xsessions/plasmax11.desktop
-          case $F in kollege|neu|offline) ID=2803;; mittel) ID=1b80;; alt) ID=1180;; esac
+          case $F in kollege|jetzt|neu|offline) ID=2803;; mittel) ID=1b80;; alt) ID=1180;; esac
           cat > /usr/local/bin/lspci <<EOS
           #!/bin/sh
           case "\$*" in
@@ -68,9 +70,24 @@ jobs:
             ok "modeset beim Laden" 'modprobe -S $K --show-depends nvidia-drm | grep -q "modeset=1"'
             ok "X11 als Standard" 'grep -q plasmax11 $X'
           }
+          steam() {
+            apt-get install -y -qq --no-install-recommends flatpak > /tmp/fp.log 2>&1 || tail -5 /tmp/fp.log
+            flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+            flatpak install -y --noninteractive --system --no-deps --no-related flathub com.valvesoftware.Steam 2>&1 | tail -2; flatpak list --system --columns=application,branch
+          }
+          teil() {
+            flatpak list --system --runtime --columns=application | grep nvidia
+            for g in GL GL32; do D=/var/lib/flatpak/runtime/org.freedesktop.Platform.$g.nvidia-$2/x86_64/1.4/active/files
+              ok "Steam-Teil $g $1" "[ -n \"\$(find $D/ -name 'libGLX_nvidia.so.$1' 2>/dev/null)\" ]"; ok "Vulkan in $g" "[ -n \"\$(find $D/ -name 'nvidia_icd*.json' 2>/dev/null)\" ]"; done
+          }
           ok Selbsttest '$NV --selftest'
-          if [ $F = kollege ]; then
-            altertreiber; stand; $NV --auto; ok "Rueckgabe" "[ $? = 0 ]"; stand; neu_ok
+          if [ $F = jetzt ]; then
+            $NV --auto > /dev/null; stand; ok "Knopf bietet Rueckweg" '[ "$($NV --stand)" = zurueck ]'; steam; rm -f $M
+            $NV --auto; cat $M; ok "Meldung zu Steam" 'grep -q "Steam und Spiele wurde geladen" $M'; teil 595.112.13 595-112-13
+            echo "=== Knopf Vorheriger Treiber"; $NV --zurueck; deb_ok; teil 550.163.01 550-163-01; ok "Knopf bietet neuen an" '[ "$($NV --stand)" = neu ]'
+            echo "=== Knopf Neuer Treiber"; $NV --neu; stand; neu_ok; ok "Knopf bietet Rueckweg" '[ "$($NV --stand)" = zurueck ]'
+          elif [ $F = kollege ]; then
+            steam; altertreiber; stand; $NV --auto; ok "Rueckgabe" "[ $? = 0 ]"; stand; neu_ok; teil 595.112.13 595-112-13
             rm -f $M; S=$(date +%s); $NV --auto; ok "Zweiter Lauf tut nichts" "[ $? = 0 -a ! -e $M -a $(( $(date +%s) - S )) -lt 20 ]"
             echo "=== Zurueck"; $NV --zurueck; ok "Rueckgabe zurueck" "[ $? = 0 ]"; stand; deb_ok
             $NV --auto; ok "Bleibt auf 550" '[[ $(V) == 550.* ]]'
