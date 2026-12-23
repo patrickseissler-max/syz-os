@@ -6,6 +6,8 @@ Aufrufe:
                            schreibt das Ergebnis nach /var/lib/syz/nvidia-meldung.txt
   syz-nvidia --login       beim Anmelden: fragt einmal, ob der Treiber installiert werden soll
   syz-nvidia --zurueck     (als Administrator) entfernt den Treiber von Nvidia, richtet den von Debian ein
+  syz-nvidia --neu         (als Administrator) macht --zurueck rueckgaengig
+  syz-nvidia --stand       zeigt, welcher Wechsel moeglich ist (fuer SyZ Update)
   syz-nvidia --selftest    Pruefung ohne Hardware
 """
 import os
@@ -322,6 +324,33 @@ def zweig_pakete():
     return [z.split("|")[1] for z in r.stdout.splitlines() if re.match(r"^i.*\|%s\.[^|]*$" % NV_ZWEIG, z)]
 
 
+def flatpak_teile(treiber):
+    """Programme aus dem Store (Steam) brauchen den Treiber noch einmal in genau derselben Version."""
+    name = re.sub(r"[-+~].*", "", treiber.split(":")[-1]).replace(".", "-")
+    return ["org.freedesktop.Platform.%s.nvidia-%s" % (g, name) for g in ("GL", "GL32")] if name else []
+
+
+def flatpak_abgleichen():
+    """Den Treiberteil fuer Store-Programme holen. Gibt eine Meldung zurueck, leer wenn nichts zu tun war."""
+    def da(art):
+        try:
+            return subprocess.run(["flatpak", "list", "--system", art, "--columns=application"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True).stdout.split()
+        except OSError:
+            return []
+    if not da("--app"):
+        return ""
+    vorhanden = da("--runtime")
+    fehlt = [t for t in flatpak_teile(version("nvidia-driver")) if t not in vorhanden]
+    if not fehlt:
+        return ""
+    ok = [lauf(["flatpak", "install", "-y", "--noninteractive", "--system", "flathub", t + "//1.4"],
+               stdin=subprocess.DEVNULL).returncode == 0 for t in fehlt]
+    if all(ok):
+        return "Der passende Treiber-Teil für Steam und Spiele wurde geladen."
+    return "Der Treiber-Teil für Steam konnte nicht geladen werden. Bitte SyZ Update später noch einmal starten."
+
+
 def modul_einstellungen():
     return MODESET_TEXT_NEU if version("nvidia-driver").startswith(NV_ZWEIG + ".") else MODESET_TEXT
 
@@ -343,7 +372,10 @@ def zurueck():
     fehler = debian_treiber()
     wayland_einschalten()
     lauf(["update-initramfs", "-u", "-k", "all"])
-    text = fehler or "Der bewährte Nvidia-Treiber ist wieder eingerichtet. Bitte den Computer neu starten."
+    text = fehler
+    if not fehler:
+        steam = flatpak_abgleichen()
+        text = "Der vorherige Nvidia-Treiber ist wieder eingerichtet. Bitte den Computer jetzt neu starten." + ("\n" + steam if steam else "") + secure_boot_text()
     melden(text)
     print(text)
     return 1 if fehler else 0
@@ -366,6 +398,23 @@ def secure_boot_text():
     return "\n\nSecure Boot ist an, der Schlüssel konnte nicht vorbereitet werden. Am einfachsten Secure Boot im BIOS ausschalten, dann lädt der Treiber."
 
 
+def neu():
+    """Nach --zurueck doch wieder den neuen Treiber einrichten."""
+    if os.geteuid() == 0 and os.path.exists(SPERRE):
+        os.remove(SPERRE)
+    return auto()
+
+
+def stand():
+    """Fuer SyZ Update: welcher Wechsel moeglich ist (zurueck, neu oder nichts)."""
+    if klasse(karten_ids(aktuelle_lspci())) == "neu" and not im_live_system():
+        if os.path.exists(SPERRE):
+            print("neu")
+        elif version("nvidia-driver").startswith(NV_ZWEIG + "."):
+            print("zurueck")
+    return 0
+
+
 def auto():
     if os.geteuid() != 0:
         return 2
@@ -384,8 +433,14 @@ def auto():
     if da and (art == "mittel" or da.startswith(NV_ZWEIG + ".")) and modul_version():
         if art == "mittel":
             x11_als_standard(True)
+        texte = []
         if wayland_einschalten(text=modul_einstellungen()):  # Treiber ist schon da, nur die Einstellung fehlte
-            melden("Die Einstellung für den Nvidia-Treiber wurde ergänzt. Bitte den Computer neu starten.")
+            texte.append("Die Einstellung für den Nvidia-Treiber wurde ergänzt.")
+        steam = flatpak_abgleichen()
+        if steam:
+            texte.append(steam)
+        if texte:
+            melden("\n".join(texte) + "\nBitte den Computer neu starten.")
         return 0
     log("=== SyZ Nvidia: %s, Klasse %s ===" % (", ".join("%04x" % i for i in ids), art))
     lauf(["dpkg", "--configure", "-a"], stdin=subprocess.DEVNULL)
@@ -405,7 +460,8 @@ def auto():
         fertig = "Der Nvidia-Treiber (%s) ist eingerichtet. Bitte den Computer jetzt neu starten." % version("nvidia-driver")
     if not wayland_einschalten(text=modul_einstellungen()):
         lauf(["update-initramfs", "-u", "-k", "all"])
-    melden(fertig + secure_boot_text())
+    steam = flatpak_abgleichen()
+    melden(fertig + ("\n" + steam if steam else "") + secure_boot_text())
     return 0
 
 
@@ -450,6 +506,8 @@ def selftest():
                         (0x1180, "alt"), (0x1287, "alt"), (0x0DC4, "alt")):
         assert klasse([nummer]) == art, hex(nummer)
     assert klasse([0x2803, 0x1B80]) == "mittel" and klasse([0x2803, 0x1180]) == "neu"
+    assert flatpak_teile("595.112.13-1") == ["org.freedesktop.Platform.GL.nvidia-595-112-13", "org.freedesktop.Platform.GL32.nvidia-595-112-13"]
+    assert flatpak_teile("550.163.01-2")[0].endswith("nvidia-550-163-01") and flatpak_teile("") == []
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         ziel = os.path.join(d, "x.conf")
@@ -461,4 +519,4 @@ def selftest():
 
 if __name__ == "__main__":
     a = sys.argv[1] if len(sys.argv) > 1 else ""
-    sys.exit({"--auto": auto, "--login": login, "--zurueck": zurueck, "--selftest": selftest}.get(a, lambda: 2)())
+    sys.exit({"--auto": auto, "--login": login, "--zurueck": zurueck, "--neu": neu, "--stand": stand, "--selftest": selftest}.get(a, lambda: 2)())
