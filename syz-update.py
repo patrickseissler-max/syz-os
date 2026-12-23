@@ -148,6 +148,62 @@ def run_update(info, progress=lambda p, t: None):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def nvidia_wechsel():
+    """Welcher Treiberwechsel angeboten wird: "zurueck", "neu" oder nichts."""
+    try:
+        wahl = subprocess.run([NVIDIA, "--stand"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=20).stdout.strip()
+    except Exception:
+        return ""
+    return wahl if wahl in ("zurueck", "neu") else ""
+
+
+def nvidia_knopf(app, d, box, label, sperren):
+    """Knopf zum Wechseln zwischen vorherigem und neuem Nvidia-Treiber, nur wenn es etwas zu wechseln gibt."""
+    from PyQt6.QtWidgets import QMessageBox, QPushButton
+    wahl = nvidia_wechsel()
+    if not wahl:
+        return
+    name = "Vorheriger Nvidia-Treiber" if wahl == "zurueck" else "Neuer Nvidia-Treiber"
+    frage = ("Laufen Spiele mit dem neuen Nvidia-Treiber schlechter?\n\nDann wird jetzt der vorherige Treiber eingerichtet."
+             if wahl == "zurueck" else "Den neuen Nvidia-Treiber wieder einrichten?")
+    knopf = QPushButton(name)
+    knopf.setObjectName("spaeter")
+    box.addWidget(knopf)
+    sperren.append(knopf)
+
+    def wechseln():
+        m = QMessageBox(d)
+        m.setWindowTitle("SyZ Update")
+        m.setText(frage + "\nDas dauert einige Minuten und braucht Internet. Danach neu starten.")
+        ja, nein = m.addButton("Ja, wechseln", QMessageBox.ButtonRole.AcceptRole), m.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+        nein.setObjectName("spaeter")
+        m.exec()
+        if m.clickedButton() is not ja:
+            return
+        for k in sperren:
+            k.setEnabled(False)
+        label.setText("Der Treiber wird gewechselt. Das kann 10 Minuten dauern.\nBitte den Computer nicht ausschalten.")
+        proc = subprocess.Popen(["pkexec", NVIDIA, "--" + wahl])
+        while proc.poll() is None:
+            app.processEvents()
+            time.sleep(0.1)
+        text = "Das hat nicht geklappt."
+        if proc.returncode in (126, 127):
+            text = "Es wurde nichts geändert."
+        else:
+            try:
+                with open(NVIDIA_MELDUNG, encoding="utf-8") as f:
+                    text = f.read().strip() or text
+            except OSError:
+                pass
+        label.setText(text)
+        for k in sperren:
+            k.setEnabled(True)
+        if proc.returncode not in (126, 127):
+            knopf.hide()
+    knopf.clicked.connect(wechseln)
+
+
 def window(info, mine):
     from PyQt6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout)
     from PyQt6.QtGui import QIcon
@@ -164,10 +220,13 @@ def window(info, mine):
     title.setStyleSheet("font-size:20px;font-weight:bold;")
     box.addWidget(title)
     if info is None:
-        box.addWidget(QLabel("Deine Version: %s\nDu hast bereits alles Neue." % vlabel(mine) if mine else
-                             "Gerade kann nicht nach Neuem gesucht werden.\nBitte die Internetverbindung prüfen."))
+        label = QLabel("Deine Version: %s\nDu hast bereits alles Neue." % vlabel(mine) if mine else
+                       "Gerade kann nicht nach Neuem gesucht werden.\nBitte die Internetverbindung prüfen.")
+        label.setWordWrap(True)
+        box.addWidget(label)
         ok = QPushButton("Schließen")
         ok.clicked.connect(d.accept)
+        nvidia_knopf(app, d, box, label, [ok])
         box.addWidget(ok)
         d.exec()
         return
@@ -189,9 +248,12 @@ def window(info, mine):
     row.addWidget(later)
     box.addLayout(row)
     later.clicked.connect(d.reject)
+    sperren = [go, later]
+    nvidia_knopf(app, d, box, label, sperren)
 
     def start():
-        go.setEnabled(False)
+        for k in sperren:
+            k.setEnabled(False)
         bar.show()
         def progress(p, t):
             bar.setValue(p)
@@ -202,6 +264,9 @@ def window(info, mine):
         bar.hide()
         go.hide()
         later.setText("Schließen")
+        later.setEnabled(True)
+        for k in sperren[2:]:  # nach einem Update erst neu starten, dann wechseln
+            k.hide()
     go.clicked.connect(start)
     d.exec()
 
